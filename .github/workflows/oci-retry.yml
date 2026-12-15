@@ -1,9 +1,9 @@
+
 name: Oracle Cloud Auto Retry
 
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
-
+    - cron: '3,18,33,48 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,13 @@ jobs:
       OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
 
     steps:
+      - name: Verify workflow trigger
+        run: |
+          echo "Trigger: $GITHUB_EVENT_NAME"
+          echo "Execution time: $(date -u)"
+          echo "Run number: $GITHUB_RUN_NUMBER"
+          echo "Branch: $GITHUB_REF_NAME"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
