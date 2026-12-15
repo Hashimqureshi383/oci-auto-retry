@@ -6,7 +6,10 @@ import oci
 
 from datetime import datetime, timezone
 
-# Oracle Cloud authentication
+# ==========================================
+# OCI Configuration
+# ==========================================
+
 config = {
     "user": os.environ["OCI_USER"],
     "tenancy": os.environ["OCI_TENANCY"],
@@ -15,9 +18,7 @@ config = {
     "key_content": os.environ["OCI_PRIVATE_KEY"]
 }
 
-stack_id = os.environ["OCI_STACK_ID"]
-
-# Safety limit
+STACK_ID = os.environ["OCI_STACK_ID"]
 MAX_APPLY_ATTEMPTS = 500
 
 oci.config.validate_config(config)
@@ -35,22 +36,82 @@ def log(message):
     print(f"[{timestamp}] {message}", flush=True)
 
 
+def get_failure_logs(job_id):
+    messages = []
+
+    # Method 1: Retrieve individual console logs
+    try:
+        response = (
+            oci.pagination.list_call_get_all_results(
+                client.get_job_logs,
+                job_id
+            )
+        )
+
+        for entry in response.data:
+            if entry.message:
+                messages.append(entry.message)
+
+        log(f"Retrieved {len(messages)} log entries.")
+
+    except Exception as error:
+        log(
+            "Console log retrieval failed: "
+            + type(error).__name__
+        )
+
+    # Method 2: Retrieve complete raw logs
+    try:
+        response = client.get_job_logs_content(job_id)
+
+        raw_logs = response.data.content.decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        messages.append(raw_logs)
+        log("Retrieved complete raw job logs.")
+
+    except Exception as error:
+        log(
+            "Raw log retrieval failed: "
+            + type(error).__name__
+        )
+
+    text = "\n".join(messages)
+
+    # Remove terminal formatting
+    text = re.sub(
+        r"\x1b\[[0-?]*[ -/]*[@-~]",
+        "",
+        text
+    )
+
+    # Normalize whitespace and Terraform borders
+    text = text.replace("│", " ")
+    text = text.replace("╷", " ")
+    text = text.replace("╵", " ")
+    text = re.sub(r"\s+", " ", text)
+
+    return text.lower()
+
+
 def main():
+
     log("Starting OCI deployment check.")
 
-    # Verify stack access
-    client.get_stack(stack_id)
+    client.get_stack(STACK_ID)
     log("Stack access verified.")
 
-    # Retrieve all existing jobs
     jobs = oci.pagination.list_call_get_all_results(
         client.list_jobs,
-        stack_id=stack_id
+        stack_id=STACK_ID
     ).data
 
-    # Do not submit a job while another is active
     terminal_states = {
-        "SUCCEEDED", "FAILED", "CANCELED"
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELED"
     }
 
     active_jobs = [
@@ -59,11 +120,10 @@ def main():
     ]
 
     if active_jobs:
-        log("Existing job is still active.")
+        log("An existing job is still active.")
         log("Skipping this execution.")
         return
 
-    # Find previous Apply jobs
     apply_jobs = [
         job for job in jobs
         if job.operation == "APPLY"
@@ -74,22 +134,23 @@ def main():
         reverse=True
     )
 
-    # Stop if deployment has already succeeded
+    log(f"Total previous Apply jobs: {len(apply_jobs)}")
+
+    # Stop if any previous Apply succeeded
     if any(
         job.lifecycle_state == "SUCCEEDED"
         for job in apply_jobs
     ):
         log("SUCCESS: Stack already deployed.")
-        log("No further Apply jobs will be submitted.")
+        log("No additional deployment required.")
         return
 
-    # Limit total automatic retry attempts
     if len(apply_jobs) >= MAX_APPLY_ATTEMPTS:
         log("Maximum Apply attempts reached.")
         sys.exit(1)
 
-    # Inspect the latest failure
     if apply_jobs:
+
         latest = apply_jobs[0]
 
         log(
@@ -98,64 +159,90 @@ def main():
         )
 
         if latest.lifecycle_state != "FAILED":
-            log("Previous job was not a capacity failure.")
+            log("Previous job requires manual review.")
+            sys.exit(1)
+
+        failure_text = get_failure_logs(latest.id)
+
+        log(
+            f"Retrieved log text length: "
+            f"{len(failure_text)} characters."
+        )
+
+        if not failure_text.strip():
+            log("No failure logs available.")
             log("Manual inspection required.")
             sys.exit(1)
 
-        response = (
-            oci.pagination.list_call_get_all_results(
-                client.get_job_logs,
-                latest.id
-            )
-        )
+        # Permanent errors: do not retry
+        blocking_patterns = [
+            r"limitexceeded",
+            r"quotaexceeded",
+            r"quota exceeded",
+            r"service limit exceeded",
+            r"notauthorized",
+            r"notauthenticated",
+            r"invalidparameter",
+            r"authentication failed",
+            r"authorization failed"
+        ]
 
-        failure_text = str(
-            oci.util.to_dict(response.data)
-        )
+        for pattern in blocking_patterns:
+            if re.search(pattern, failure_text):
+                log("Non-retryable error detected.")
+                log(f"Matched error pattern: {pattern}")
+                sys.exit(1)
 
-        # Do not retry configuration or quota errors
-        blocking_pattern = (
-            r"LimitExceeded|QuotaExceeded|"
-            r"NotAuthorized|NotAuthenticated|"
-            r"InvalidParameter"
-        )
+        # Temporary capacity errors
+        capacity_patterns = [
+            r"out of (host )?capacity",
+            r"outofhostcapacity",
+            r"outofcapacity",
+            r"insufficient (host )?capacity",
+            r"not enough (host )?capacity",
+            r"capacity is (currently )?unavailable",
+            r"no (available )?host capacity",
+            r"no capacity available",
+            r"unable to find available capacity",
+            r"host capacity (is )?unavailable"
+        ]
 
-        if re.search(
-            blocking_pattern,
-            failure_text,
-            re.IGNORECASE
-        ):
-            log("Configuration or quota error detected.")
-            log("Review Oracle Resource Manager logs.")
-            sys.exit(1)
-
-        # Only retry recognized temporary failures
-        retry_pattern = (
-            r"out of host capacity|"
-            r"out of capacity|"
-            r"insufficient host capacity|"
-            r"TooManyRequests|"
-            r"too many requests|"
+        rate_limit_patterns = [
+            r"toomanyrequests",
+            r"too many requests",
             r"rate limit exceeded"
+        ]
+
+        capacity_error = any(
+            re.search(pattern, failure_text)
+            for pattern in capacity_patterns
         )
 
-        if not re.search(
-            retry_pattern,
-            failure_text,
-            re.IGNORECASE
-        ):
-            log("Unrecognized deployment failure.")
-            log("Review Oracle Resource Manager logs.")
-            sys.exit(1)
+        rate_limit_error = any(
+            re.search(pattern, failure_text)
+            for pattern in rate_limit_patterns
+        )
 
-        log("Retryable capacity or rate-limit failure.")
+        if capacity_error:
+            log("Confirmed capacity error detected.")
+            log("Deployment will be retried.")
+
+        elif rate_limit_error:
+            log("Previous rate-limit error detected.")
+            log("Deployment will be retried.")
+
+        else:
+            log("Unrecognized deployment failure.")
+            log("Inspect the failed Apply job in OCI.")
+            log("No new Apply job submitted.")
+            sys.exit(1)
 
     # Submit a new Apply job
-    log("Submitting Resource Manager Apply job.")
+    log("Submitting a new Resource Manager Apply job.")
 
     details = (
         oci.resource_manager.models.CreateJobDetails(
-            stack_id=stack_id,
+            stack_id=STACK_ID,
             display_name=(
                 "GitHub-OCI-Retry-"
                 + datetime.now(
@@ -178,20 +265,22 @@ def main():
         retry_strategy=oci.retry.NoneRetryStrategy()
     )
 
-    log("Apply job successfully submitted.")
+    log("New Apply job submitted successfully.")
     log(f"Job status: {response.data.lifecycle_state}")
-    log("Oracle will execute the deployment.")
-    log("The next scheduled run will check the result.")
+    log("Next scheduled run will check the result.")
 
 
 if __name__ == "__main__":
+
     try:
         main()
 
     except oci.exceptions.ServiceError as error:
+
         if error.status == 429:
-            log("Oracle API rate limit encountered.")
-            log("Waiting until next scheduled execution.")
+            log("OCI API rate limit encountered.")
+            log("Waiting for next scheduled execution.")
+
         else:
             log(
                 f"OCI error: HTTP {error.status}, "
@@ -200,5 +289,8 @@ if __name__ == "__main__":
             sys.exit(1)
 
     except Exception as error:
-        log(f"Unexpected error: {type(error).__name__}")
+        log(
+            f"Unexpected error: "
+            f"{type(error).__name__}"
+        )
         sys.exit(1)
