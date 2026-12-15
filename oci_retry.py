@@ -7,7 +7,7 @@ import oci
 from datetime import datetime, timezone
 
 # ==========================================
-# OCI Configuration
+# OCI Auto Retry V3
 # ==========================================
 
 config = {
@@ -36,11 +36,80 @@ def log(message):
     print(f"[{timestamp}] {message}", flush=True)
 
 
-def get_failure_logs(job_id):
+def normalize(text):
+
+    text = re.sub(
+        r"\x1b\[[0-?]*[ -/]*[@-~]",
+        "",
+        text
+    )
+
+    text = text.replace("│", " ")
+    text = text.replace("╷", " ")
+    text = text.replace("╵", " ")
+    text = re.sub(r"\s+", " ", text)
+
+    return text.strip().lower()
+
+
+def read_response_data(data):
+
+    if data is None:
+        return ""
+
+    if isinstance(data, str):
+        return data
+
+    if isinstance(data, bytes):
+        return data.decode(
+            "utf-8", errors="replace"
+        )
+
+    if hasattr(data, "content"):
+        return read_response_data(data.content)
+
+    return ""
+
+
+def get_failure_information(job_id):
+
     messages = []
 
-    # Method 1: Retrieve individual console logs
+    # Method 1: Job failure metadata
     try:
+
+        job = client.get_job(job_id).data
+
+        details = getattr(
+            job, "failure_details", None
+        )
+
+        if details:
+
+            code = getattr(details, "code", "") or ""
+            message = getattr(
+                details, "message", ""
+            ) or ""
+
+            messages.append(str(code))
+            messages.append(str(message))
+
+            log(f"Job failure code: {code}")
+            log("Retrieved job failure metadata.")
+
+        else:
+            log("No job failure metadata available.")
+
+    except Exception as error:
+
+        log(
+            "Failure metadata retrieval failed: "
+            + type(error).__name__
+        )
+
+    # Method 2: Standard console logs
+    try:
+
         response = (
             oci.pagination.list_call_get_all_results(
                 client.get_job_logs,
@@ -48,57 +117,83 @@ def get_failure_logs(job_id):
             )
         )
 
-        for entry in response.data:
-            if entry.message:
-                messages.append(entry.message)
+        entries = response.data or []
 
-        log(f"Retrieved {len(messages)} log entries.")
+        for entry in entries:
+
+            message = getattr(
+                entry, "message", None
+            )
+
+            if message:
+                messages.append(str(message))
+
+        log(f"Retrieved {len(entries)} log entries.")
 
     except Exception as error:
+
         log(
             "Console log retrieval failed: "
             + type(error).__name__
         )
 
-    # Method 2: Retrieve complete raw logs
+    # Method 3: Raw console logs
     try:
-        response = client.get_job_logs_content(job_id)
 
-        raw_logs = response.data.content.decode(
-            "utf-8",
-            errors="replace"
+        response = client.get_job_logs_content(
+            job_id
         )
 
-        messages.append(raw_logs)
-        log("Retrieved complete raw job logs.")
+        raw_text = read_response_data(
+            response.data
+        )
+
+        if raw_text:
+            messages.append(raw_text)
+
+        log(f"Raw logs: {len(raw_text)} characters.")
 
     except Exception as error:
+
         log(
             "Raw log retrieval failed: "
             + type(error).__name__
         )
 
-    text = "\n".join(messages)
+    # Method 4: Detailed Terraform logs
+    try:
 
-    # Remove terminal formatting
-    text = re.sub(
-        r"\x1b\[[0-?]*[ -/]*[@-~]",
-        "",
-        text
-    )
+        response = (
+            client.get_job_detailed_log_content(
+                job_id
+            )
+        )
 
-    # Normalize whitespace and Terraform borders
-    text = text.replace("│", " ")
-    text = text.replace("╷", " ")
-    text = text.replace("╵", " ")
-    text = re.sub(r"\s+", " ", text)
+        detailed_text = read_response_data(
+            response.data
+        )
 
-    return text.lower()
+        if detailed_text:
+            messages.append(detailed_text)
+
+        log(
+            f"Detailed logs: "
+            f"{len(detailed_text)} characters."
+        )
+
+    except Exception as error:
+
+        log(
+            "Detailed log retrieval unavailable: "
+            + type(error).__name__
+        )
+
+    return normalize("\n".join(messages))
 
 
 def main():
 
-    log("Starting OCI deployment check.")
+    log("Starting OCI deployment check - V3.")
 
     client.get_stack(STACK_ID)
     log("Stack access verified.")
@@ -120,7 +215,8 @@ def main():
     ]
 
     if active_jobs:
-        log("An existing job is still active.")
+
+        log("Existing job is active.")
         log("Skipping this execution.")
         return
 
@@ -136,16 +232,19 @@ def main():
 
     log(f"Total previous Apply jobs: {len(apply_jobs)}")
 
-    # Stop if any previous Apply succeeded
+    # Stop after successful deployment
     if any(
         job.lifecycle_state == "SUCCEEDED"
         for job in apply_jobs
     ):
+
         log("SUCCESS: Stack already deployed.")
-        log("No additional deployment required.")
+        log("No additional Apply jobs required.")
         return
 
+    # Safety limit
     if len(apply_jobs) >= MAX_APPLY_ATTEMPTS:
+
         log("Maximum Apply attempts reached.")
         sys.exit(1)
 
@@ -159,86 +258,75 @@ def main():
         )
 
         if latest.lifecycle_state != "FAILED":
+
             log("Previous job requires manual review.")
             sys.exit(1)
 
-        failure_text = get_failure_logs(latest.id)
+        failure_text = get_failure_information(
+            latest.id
+        )
 
         log(
-            f"Retrieved log text length: "
+            f"Combined failure information: "
             f"{len(failure_text)} characters."
         )
 
-        if not failure_text.strip():
-            log("No failure logs available.")
-            log("Manual inspection required.")
+        # Permanent errors
+        blocking_pattern = (
+            r"limitexceeded|quotaexceeded|"
+            r"quota exceeded|service limit exceeded|"
+            r"notauthorized|notauthenticated|"
+            r"invalidparameter|authentication failed|"
+            r"authorization failed"
+        )
+
+        if re.search(
+            blocking_pattern, failure_text
+        ):
+
+            log("Non-retryable error detected.")
+            log("Manual correction required.")
             sys.exit(1)
 
-        # Permanent errors: do not retry
-        blocking_patterns = [
-            r"limitexceeded",
-            r"quotaexceeded",
-            r"quota exceeded",
-            r"service limit exceeded",
-            r"notauthorized",
-            r"notauthenticated",
-            r"invalidparameter",
-            r"authentication failed",
-            r"authorization failed"
-        ]
-
-        for pattern in blocking_patterns:
-            if re.search(pattern, failure_text):
-                log("Non-retryable error detected.")
-                log(f"Matched error pattern: {pattern}")
-                sys.exit(1)
-
-        # Temporary capacity errors
-        capacity_patterns = [
-            r"out of (host )?capacity",
-            r"outofhostcapacity",
-            r"outofcapacity",
-            r"insufficient (host )?capacity",
-            r"not enough (host )?capacity",
-            r"capacity is (currently )?unavailable",
-            r"no (available )?host capacity",
-            r"no capacity available",
-            r"unable to find available capacity",
+        # Capacity errors
+        capacity_pattern = (
+            r"out of (host )?capacity|"
+            r"outofhostcapacity|outofcapacity|"
+            r"insufficient (host )?capacity|"
+            r"not enough (host )?capacity|"
+            r"capacity is (currently )?unavailable|"
+            r"no (available )?host capacity|"
+            r"no capacity available|"
+            r"unable to find available capacity|"
             r"host capacity (is )?unavailable"
-        ]
+        )
 
-        rate_limit_patterns = [
-            r"toomanyrequests",
-            r"too many requests",
+        # Rate-limit errors
+        rate_pattern = (
+            r"toomanyrequests|"
+            r"too many requests|"
             r"rate limit exceeded"
-        ]
-
-        capacity_error = any(
-            re.search(pattern, failure_text)
-            for pattern in capacity_patterns
         )
 
-        rate_limit_error = any(
-            re.search(pattern, failure_text)
-            for pattern in rate_limit_patterns
-        )
+        if re.search(capacity_pattern, failure_text):
 
-        if capacity_error:
-            log("Confirmed capacity error detected.")
-            log("Deployment will be retried.")
+            log("Confirmed capacity error.")
+            log("Retrying deployment.")
 
-        elif rate_limit_error:
-            log("Previous rate-limit error detected.")
-            log("Deployment will be retried.")
+        elif re.search(rate_pattern, failure_text):
+
+            log("Confirmed rate-limit error.")
+            log("Retrying deployment.")
 
         else:
-            log("Unrecognized deployment failure.")
-            log("Inspect the failed Apply job in OCI.")
+
+            log("Failure reason could not be confirmed.")
             log("No new Apply job submitted.")
+            log("Inspect OCI or run a manual diagnostic.")
             sys.exit(1)
 
-    # Submit a new Apply job
-    log("Submitting a new Resource Manager Apply job.")
+    # Submit new deployment
+    log("Submitting Resource Manager Apply job.")
 
     details = (
         oci.resource_manager.models.CreateJobDetails(
@@ -265,7 +353,7 @@ def main():
         retry_strategy=oci.retry.NoneRetryStrategy()
     )
 
-    log("New Apply job submitted successfully.")
+    log("New Apply job successfully submitted.")
     log(f"Job status: {response.data.lifecycle_state}")
     log("Next scheduled run will check the result.")
 
@@ -278,17 +366,20 @@ if __name__ == "__main__":
     except oci.exceptions.ServiceError as error:
 
         if error.status == 429:
+
             log("OCI API rate limit encountered.")
             log("Waiting for next scheduled execution.")
 
         else:
+
             log(
-                f"OCI error: HTTP {error.status}, "
+                f"OCI API error: HTTP {error.status}, "
                 f"code={error.code}"
             )
             sys.exit(1)
 
     except Exception as error:
+
         log(
             f"Unexpected error: "
             f"{type(error).__name__}"
