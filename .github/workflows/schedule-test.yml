@@ -1,0 +1,22 @@
+name: Schedule Diagnostic Test
+
+on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+
+    steps:
+      - name: Check scheduler
+        run: |
+          echo "Scheduler is working!"
+          echo "Trigger: $GITHUB_EVENT_NAME"
+          echo "Time: $(date -u)"
+          echo "Run number: $GITHUB_RUN_NUMBER"
