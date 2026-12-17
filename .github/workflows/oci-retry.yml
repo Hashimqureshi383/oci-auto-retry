@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: oracle-cloud-auto-retry
@@ -23,6 +24,7 @@ jobs:
       OCI_REGION: ${{ secrets.OCI_REGION }}
       OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
       OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+      OCI_TOPIC_ID: ${{ secrets.OCI_TOPIC_ID }}
 
     steps:
       - name: Verify workflow trigger
@@ -40,5 +42,12 @@ jobs:
           python -m pip install oci
 
       - name: Check and retry OCI deployment
+        id: retry
+        run: python oci_retry.py
+      
+      - name: Disable workflow after success
+        if: steps.retry.outputs.deployment_succeeded == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python oci_retry.py
+          gh workflow disable oci-retry.yml --repo "$GITHUB_REPOSITORY"
