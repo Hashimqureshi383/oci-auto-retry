@@ -190,7 +190,36 @@ def get_failure_information(job_id):
 
     return normalize("\n".join(messages))
 
+def send_success_email():
+    topic_id = os.environ["OCI_TOPIC_ID"]
 
+    control_client = oci.ons.NotificationControlPlaneClient(
+        config
+    )
+
+    topic = control_client.get_topic(topic_id).data
+
+    notification_client = oci.ons.NotificationDataPlaneClient(
+        config,
+        service_endpoint=topic.api_endpoint
+    )
+
+    notification_client.publish_message(
+        topic_id=topic_id,
+        message_details=oci.ons.models.MessageDetails(
+            title="SUCCESS: Oracle Cloud Instance Deployment",
+            body=(
+                "Your Oracle Resource Manager Apply job "
+                "has succeeded in Singapore.\n\n"
+                "Please verify the instance is RUNNING "
+                "in your OCI Console.\n\n"
+                "https://cloud.oracle.com/"
+            )
+        )
+    )
+
+    log("Success email notification submitted.")
+    
 def main():
 
     log("Starting OCI deployment check - V3.")
@@ -237,9 +266,14 @@ def main():
         job.lifecycle_state == "SUCCEEDED"
         for job in apply_jobs
     ):
-
         log("SUCCESS: Stack already deployed.")
-        log("No additional Apply jobs required.")
+    
+        send_success_email()
+    
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                f.write("deployment_succeeded=true\n")
+    
         return
 
     # Safety limit
