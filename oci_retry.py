@@ -19,7 +19,7 @@ config = {
 }
 
 STACK_ID = os.environ["OCI_STACK_ID"]
-MAX_APPLY_ATTEMPTS = 500
+MAX_APPLY_ATTEMPTS = 1000
 
 oci.config.validate_config(config)
 
